@@ -910,6 +910,9 @@ struct RoiGate {
   // 本帧要不要裁？返回 std::nullopt 表示"这一帧走全图"。
   std::optional<cv::Rect> next(const cv::Size& full) {
     ++frame_no;
+    // AIM_ROI=0 可关掉 ROI 二次检测（用于"完全复刻原始基线"的对照实验）
+    static const bool roi_off = std::getenv("AIM_ROI") && std::string(std::getenv("AIM_ROI")) == "0";
+    if (roi_off) return std::nullopt;
     if (!has_lock || full.width <= 0 || full.height <= 0) return std::nullopt;
     if (kFullEvery > 1 && frame_no % kFullEvery == 0) return std::nullopt;   // 定期回退
     const int w = std::min(full.width, std::max(128, kWidth));

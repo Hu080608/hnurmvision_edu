@@ -192,12 +192,70 @@ void publish_and_stat(rmaim::Io& io, const rmaim::Command& cmd, SharedObs& share
 
 }  // namespace
 
+// ============================================================================
+// 讲义路线（原仓库行为）：lesson03 检测 → lesson04 跟踪(PnP+EKF) → lesson05 瞄准 → 发布
+// 由 `--mode lesson`（或环境变量 AIM_MODE=lesson）选择；与工程路线互斥，只启动一条。
+// ============================================================================
+int run_lesson_mode(const std::string& cfg_path) {
+  training::io::IoContext devices{training::load_config(cfg_path)};
+  const auto calibration = training::load_calibration(devices.config);
+  training::TrackingState tracking;
+  devices.open();
+
+  while (!g_stop) {
+    const auto input = devices.read();
+    if (!input) continue;
+    training::Command command{};
+    const auto armors = training::lesson03_detection(input->image);
+    const auto target = training::lesson04_tracking(
+        armors, input->timestamp, input->imu_q, calibration, tracking);
+    if (target) {
+      const auto* tr = tracking.manager.selected();
+      const bool trustworthy =
+          (tr != nullptr) && tr->tracking() && (tr->misses() <= 3) &&
+          (tr->bank().position_sigma() < 0.10);
+      training::lesson05_set_attitude(input->imu_q, tracking.solver.R_world0());
+      if (trustworthy)
+        command = training::lesson05_aiming(*target, input->timestamp, input->bullet_speed);
+    }
+    if (g_stop) break;
+    // 注意：IoContext::write() 现在只"存最新指令"（发布交给线程），讲义路线没有发布线程，
+    // 所以这里直接 publish_now()。
+    devices.publish_now(command);
+
+    if (devices.config.display) {
+      training::lesson04_display(input->image, tracking);
+      cv::imshow("RoboMaster training", input->image);
+      const int key = cv::waitKey(1);
+      if (key == 27 || key == 'q') break;
+    }
+  }
+  devices.close();
+  return 0;
+}
+
 int main(int argc, char** argv) {
   std::signal(SIGINT, on_signal);
   std::signal(SIGTERM, on_signal);
 
-  const std::string cfg_path = argc > 1 ? argv[1] : "configs/simulation.yaml";
-
+  // ---- 路线选择：--mode lesson|engineer  或  环境变量 AIM_MODE=lesson|engineer ----
+  //   engineer（默认）= 工程路线：rm_aim 的检测 + 角度估计 + 四道门（实测 静止95/平移93/旋转17）
+  //   lesson          = 讲义路线：lesson03/04/05 原链路（原仓库行为：87/6.9/0）
+  std::string cfg_path = "configs/simulation.yaml";
+  std::string mode = std::getenv("AIM_MODE") ? std::getenv("AIM_MODE") : "engineer";
+  for (int i = 1; i < argc; ++i) {
+    const std::string a = argv[i];
+    if (a == "--mode" && i + 1 < argc) { mode = argv[++i]; }
+    else if (a.rfind("--", 0) == 0) { /* 其它未知选项：忽略 */ }
+    else { cfg_path = a; }
+  }
+  if (mode != "engineer" && mode != "lesson") {
+    std::printf("[fatal] 未知 --mode %s（可选：lesson | engineer）\n", mode.c_str());
+    return 2;
+  }
+  std::printf("[mode] %s路线（%s）\n", mode == "lesson" ? "讲义" : "工程", cfg_path.c_str());
+  std::fflush(stdout);
+  if (mode == "lesson") return run_lesson_mode(cfg_path);
 
   rmaim::Config cfg;
   try {
