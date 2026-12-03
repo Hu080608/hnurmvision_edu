@@ -229,14 +229,38 @@ int run_lesson_mode(const std::string& cfg_path) {
     const auto armors = training::lesson03_detection(input->image);
     const auto target = training::lesson04_tracking(
         armors, input->timestamp, input->imu_q, calibration, tracking);
+    bool trustworthy = false;
     if (target) {
       const auto* tr = tracking.manager.selected();
-      const bool trustworthy =
-          (tr != nullptr) && tr->tracking() && (tr->misses() <= 3) &&
-          (tr->bank().position_sigma() < 0.10);
+      trustworthy = (tr != nullptr) && tr->tracking() && (tr->misses() <= 3) &&
+                    (tr->bank().position_sigma() < 0.10);
       training::lesson05_set_attitude(input->imu_q, tracking.solver.R_world0());
       if (trustworthy)
         command = training::lesson05_aiming(*target, input->timestamp, input->bullet_speed);
+    }
+    // ---- 诊断：讲义路线的开火闸门为什么关（RMAIM_DUMP=<dir> 时落盘，默认不产生任何输出）----
+    {
+      static std::FILE* f_lesson = open_dump("lesson_gate.csv");
+      static std::size_t last_size = static_cast<std::size_t>(-1);
+      if (last_size == static_cast<std::size_t>(-1) && f_lesson)
+        std::fprintf(f_lesson, "# wall,n_armor,has_target,trust,shoot,yaw_cmd,fb_yaw,yerr,"
+                               "pitch_cmd,fb_pitch,perr,px,py,pz,vx,vy,vz\n");
+      last_size = last_size == static_cast<std::size_t>(-1) ? 0 : last_size;
+      if (f_lesson) {
+        const Eigen::Matrix3d R = input->imu_q.normalized().toRotationMatrix();
+        const double fb_yaw = std::atan2(R(1, 0), R(0, 0)) * 180.0 / kPi;
+        const double fb_pitch = -std::asin(std::clamp(R(2, 0), -1.0, 1.0)) * 180.0 / kPi;
+        const double yc = command.yaw * 180.0 / kPi, pc = command.pitch * 180.0 / kPi;
+        const double ye = std::fabs(std::remainder(fb_yaw - yc, 360.0));
+        const double pe = std::fabs(fb_pitch - pc);
+        const Eigen::Vector3d p = target ? target->position : Eigen::Vector3d::Zero();
+        const Eigen::Vector3d v = target ? target->velocity : Eigen::Vector3d::Zero();
+        std::fprintf(f_lesson, "%.6f,%zu,%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,"
+                               "%.4f,%.4f,%.4f,%.3f,%.3f,%.3f\n",
+                     wall_sec(), armors.size(), target ? 1 : 0, trustworthy ? 1 : 0,
+                     command.shoot ? 1 : 0, yc, fb_yaw, ye, pc, fb_pitch, pe,
+                     p.x(), p.y(), p.z(), v.x(), v.y(), v.z());
+      }
     }
     if (g_stop) break;
     // 注意：IoContext::write() 现在只"存最新指令"（发布交给线程），讲义路线没有发布线程，

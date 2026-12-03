@@ -33,6 +33,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 
 namespace training {
 namespace {
@@ -48,6 +49,23 @@ constexpr double kPitchCalibDeg = 0.93;
 // 发弹延迟（秒）：电控响应 + 摩擦轮起转
 constexpr double kFireDelaySec = 0.0;
 
+// ★ 云台跟随等效滞后（秒）。实测（results/p192_lesson_diag，平移靶）：
+//   开火判据里的 |yaw 指令 − yaw 反馈| 中位 1.145°，而目标角速度只有 ~12°/s
+//   ⇒ 等效时延 ≈ 1.145/12 ≈ 90 ms。这段时延有两个来源，量级上合起来正好是它：
+//     ① 反馈是"图像时刻"的云台姿态，指令却是按"命中时刻"算的 → 两者本来就有 dt1+tf 的时差；
+//     ② 仿真舵机跟随本身还有十几毫秒的滞后。
+//   后果：讲义路线的开火判据（|指令−反馈|<0.6°）对运动目标几乎恒假 →
+//   平移靶只打出 1.8 发/s（0.6° 门限只在 32% 的帧通过），DPS 卡在 4。
+// 这个常数在"提前量"和"开火判据"里都要用：提前量里加上它，枪口才会指向命中时刻的正确位置。
+constexpr double kServoLagSecDefault = 0.0;   // 实测：加提前量反而变差，默认 0（只保留开关）
+double servo_lag_sec() {
+  static const double v = [] {
+    const char* e = std::getenv("AIM_SERVO_LAG_MS");
+    return e ? std::atof(e) / 1000.0 : kServoLagSecDefault;
+  }();
+  return v;
+}
+
 // ---------------------------------------------------------------- 门限
 constexpr double kMinDistanceM = 0.3;    // 太近：几何退化 + 撞枪口，不解算
 constexpr double kMaxDistanceM = 20.0;   // 太远：解不出 / 精度不够
@@ -56,7 +74,15 @@ constexpr double kIterTolSec = 1e-4;     // 不动点迭代的收敛判据（0.1
 constexpr int kIterMax = 6;              // 迭代次数上限（横向靶 2 次就收敛）
 constexpr double kPitchLimitDeg = 42.0;  // 云台俯仰软限位（仿真器硬限位 ±45°）
 // 火控收敛门限（度）：装甲板在 3 m 处的角尺寸 ≈ 2.6°(宽) × 1.1°(高)，所以 yaw 允许比 pitch 松一倍。门限 = 角尺寸的一半 是"打板中心"的经验取值。
-constexpr double kSettleYawTolDeg = 0.60;    // yaw：|实测 − 指令| < 0.60°
+// yaw 门限可标定：判据改成"命中时刻的枪口指向"后，0.6° 只在 33% 的帧通过 →
+// 仿真器 10 Hz 限幅下一串只发 1 发，射速掉到 4.3 发/s。放宽门限的收益要实测（见 docs/07 §36）。
+double settle_yaw_tol_deg() {
+  static const double v = [] {
+    const char* e = std::getenv("AIM_LESSON_YAW_TOL");
+    return e ? std::atof(e) : 1.50;   // 实测最优（0.6→1.5：平移靶 23→56 DPS）
+  }();
+  return v;
+}
 constexpr double kSettlePitchTolDeg = 0.30;  // pitch：|实测 − 指令| < 0.30°
 constexpr double kMaxYawRateDeg = 120.0; // 目标角速度超过它就先不开火（防止甩枪）
 constexpr double kMaxYawStepDeg = 6.0;   // 单帧 yaw 指令最大跳变（防坏估计把云台甩出视野）
@@ -117,7 +143,10 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp, double bullet
   double theta = 0.0;
   bool solved = false;
   for (int i = 0; i < kIterMax; ++i) {
-    const Eigen::Vector3d lead_time_v = target.velocity * (dt1 + kFireDelaySec + tf);
+    // 提前量 = 图像→决策(dt1) + 发弹延迟 + 云台等效滞后 + 弹丸飞行(tf)
+    //   最后两项之外的"滞后"必须加进来，否则枪口追的是"命中时刻减去滞后"的位置。
+    const Eigen::Vector3d lead_time_v =
+        target.velocity * (dt1 + kFireDelaySec + servo_lag_sec() + tf);
     p_hit = target.position + lead_time_v;
 
     // 命中点 → 世界系单位方向（R_world0 把"上电时刻云台系"转成"世界系"）
@@ -166,8 +195,28 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp, double bullet
   const Eigen::Matrix3d& R = g_R_imu;
   const double fb_yaw = std::atan2(R(1, 0), R(0, 0)) * kRad2Deg;
   const double fb_pitch = -std::asin(std::clamp(R(2, 0), -1.0, 1.0)) * kRad2Deg;
-  const double yaw_err = std::fabs(std::remainder(fb_yaw - yaw_out, 360.0));
-  const double pitch_err = std::fabs(fb_pitch - pitch_deg);
+  // ★ 判据必须比较"同一时刻"的两个量：指令是按命中时刻算的，
+  //   所以反馈也要外推到命中时刻（用反馈角速度 × 时差），否则运动目标上恒有 rate×时差 的偏置。
+  static double g_last_fb_yaw = 0.0, g_last_fb_pitch = 0.0;
+  static TimePoint g_last_fb_time{};
+  static bool g_has_fb = false;
+  double fb_yaw_rate = 0.0, fb_pitch_rate = 0.0;
+  if (g_has_fb) {
+    const double dtf = std::chrono::duration<double>(timestamp - g_last_fb_time).count();
+    if (dtf > 1e-4 && dtf < 0.30) {
+      fb_yaw_rate = std::remainder(fb_yaw - g_last_fb_yaw, 360.0) / dtf;
+      fb_pitch_rate = (fb_pitch - g_last_fb_pitch) / dtf;
+    }
+  }
+  g_last_fb_yaw = fb_yaw;
+  g_last_fb_pitch = fb_pitch;
+  g_last_fb_time = timestamp;
+  g_has_fb = true;
+  const double horizon = dt1 + kFireDelaySec + servo_lag_sec() + tf;   // 图像时刻 → 命中时刻
+  const double fb_yaw_hit = fb_yaw + fb_yaw_rate * horizon;
+  const double fb_pitch_hit = fb_pitch + fb_pitch_rate * horizon;
+  const double yaw_err = std::fabs(std::remainder(fb_yaw_hit - yaw_out, 360.0));
+  const double pitch_err = std::fabs(fb_pitch_hit - pitch_deg);
 
   // 目标角速度门限：太快（刚跳靶/刚捕获）先别开火
   double yaw_rate = 0.0;
@@ -181,7 +230,7 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp, double bullet
   g_has_last = true;
   g_has_last_time = true;
 
-  command.shoot = (yaw_err < kSettleYawTolDeg) && (pitch_err < kSettlePitchTolDeg) &&
+  command.shoot = (yaw_err < settle_yaw_tol_deg()) && (pitch_err < kSettlePitchTolDeg) &&
                   (yaw_rate < kMaxYawRateDeg) && (tf > 0.0);
   return command;
 }
