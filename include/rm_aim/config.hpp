@@ -57,6 +57,17 @@ struct AimConfig {
   double fire_angle_gate_deg = 0.60; // 预测角度误差小于它才开火
   double fire_range_gate_m = 18.0;
   double max_yaw_step_deg = 6.0;     // 单帧 yaw 指令限幅（防甩枪）
+  // 收敛期（刚捕获/刚换靶）的瞄准点甩动速率上限（°/s）。
+  // 曾经是 600°/s（"快点对准"），但实测换靶后会自我激振：甩得越快 → 观测角（云台姿态+像素角）
+  // 越脏 → 模型预测越偏 → 越甩，持续 1.2 s 才停（results/p173_cool）。
+  // 云台姿态与图像的时间对齐补偿（ms，正值 = 向更早取姿态）。
+  // 实测（AIM_SLEW_TEST 强制甩动 + 静止靶，results/p175）：目标不动时观测方位却随云台速率线性偏移
+  //   +100°/s → +3.17°，−100°/s → −2.76°  ⇒ 换算用的姿态比图像超前 ≈30 ms。
+  // 后果：云台一动（换靶甩动时 150°/s）就产生 4.5° 的"假运动"，估计器把它当真目标去追 →
+  // 越追越甩的正反馈，换靶后要 1 s 以上才收敛。这就是"换靶反应慢"的根因。
+  double attitude_lag_ms = 30.0;
+  double acquire_slew_dps = 600.0;
+  double track_slew_dps = 250.0;
   double max_pitch_step_deg = 4.0;
   double aim_bias_u_px = 0.0;    // 瞄准像素偏置（标定用）
   double aim_bias_v_px = 32.0;   // 实测标定：3 m 处命中时板心在 v≈599

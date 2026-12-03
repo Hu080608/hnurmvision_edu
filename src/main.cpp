@@ -91,6 +91,26 @@ double now_sec() {
   return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+// ---------------- 诊断落盘（默认关闭；RMAIM_DUMP=<目录> 时才写）----------------
+// 把喂进估计器的观测流和每次决策带时间戳落盘，用于离线复算换靶后的收敛过程。
+// 默认不产生文件、不改任何行为、不影响控制台输出。
+static bool rmaim_dump_on() {
+  static const bool v = std::getenv("RMAIM_DUMP") != nullptr;
+  return v;
+}
+static double wall_sec() {
+  return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+static std::FILE* open_dump(const char* name) {
+  static const char* dir = rmaim_dump_on() ? std::getenv("RMAIM_DUMP") : nullptr;
+  if (!dir) return nullptr;
+  char path[1024];
+  std::snprintf(path, sizeof(path), "%s/%s", dir, name);
+  std::FILE* f = std::fopen(path, "w");
+  if (f) std::setvbuf(f, nullptr, _IOLBF, 0);
+  return f;
+}
+
 Eigen::Matrix3d rot_z(double r) {
   Eigen::Matrix3d m;
   m << std::cos(r), -std::sin(r), 0, std::sin(r), std::cos(r), 0, 0, 0, 1;
@@ -279,6 +299,10 @@ int main(int argc, char** argv) {
   // ---- 可视化开关（不需要改代码/重编译）----
   //   AIM_VIZ=1              → 弹 aim_viz 四区块窗口
   //   AIM_VIZ_SAVE=<目录>    → 只把画布周期存成 PNG（不弹窗，适合评测/写文档）
+  if (const char* v = std::getenv("AIM_ATT_LAG"))       // 标定用（ms）
+    cfg.aim.attitude_lag_ms = std::atof(v);
+  if (const char* v = std::getenv("AIM_ACQ_SLEW"))      // 标定/对比用
+    cfg.aim.acquire_slew_dps = std::atof(v);
   if (std::getenv("AIM_VIZ")) cfg.viz.enable = true;
   if (const char* vd = std::getenv("AIM_VIZ_SAVE")) cfg.viz.save_dir = vd;
 
@@ -324,7 +348,8 @@ int main(int argc, char** argv) {
         continue;
       }
       const double t_frame = frame.stamp_sec;
-      const auto fb_now = io.feedback_at(t_frame);   // 该帧时刻的云台反馈（供兼容日志）
+      const auto fb_now =
+          io.feedback_at(t_frame - cfg.aim.attitude_lag_ms / 1000.0);   // 该帧时刻的云台反馈（兼容日志）
       const double t_arrive = frame.stamp_sec;   // 回调时刻（steady）
       {
         std::lock_guard<std::mutex> lk(shared.mu);
@@ -381,7 +406,9 @@ int main(int argc, char** argv) {
         std::vector<Cand> cands;
         const double fx = cfg.camera.fx;
         // 该帧时刻的云台姿态（时间对齐！否则快照与反馈差 20~30 ms → 世界角漂移）
-        const rmaim::Feedback fb_f = io.feedback_at(t_frame);
+        // 姿态时间对齐：实测仍差 30 ms（见 config.hpp 的 attitude_lag_ms），这里补偿掉
+        const rmaim::Feedback fb_f =
+            io.feedback_at(t_frame - cfg.aim.attitude_lag_ms / 1000.0);
         const Eigen::Matrix3d R_w = imu_rot(fb_f.yaw_deg, fb_f.pitch_deg, fb_f.roll_deg);
         for (const auto& det : dets) {
           // 类别过滤：前哨站/基地的装甲不算自瞄目标（否则会被牵引去打场地建筑）
@@ -614,10 +641,15 @@ int main(int argc, char** argv) {
       }
     }
     static rmaim::Observation last_obs;
+    static std::FILE* f_obs = open_dump("obs.csv");
+    static std::FILE* f_dec = open_dump("dec.csv");
     if (fresh) {
       last_obs = obs;
       est.add(obs);
       last_obs_time = obs.t;
+      if (f_obs)
+        std::fprintf(f_obs, "%.6f,%.6f,%.5f,%.5f,%.4f,%.1f,%.1f\n", wall_sec(), obs.t,
+                     obs.az * 180.0 / kPi, obs.el * 180.0 / kPi, obs.range, obs.w_px, obs.w_max);
       const double age = (t_now - obs.t) * 1000.0;
       sum_age += age;
       ++age_n;
@@ -649,6 +681,28 @@ int main(int argc, char** argv) {
         if (rmaim_verbose()) std::printf("[hold] pitch=%.2f obs az=%.3f el=%.3f r=%.2f\n", cmd.pitch_deg,
                     last_obs.az * 180 / kPi, last_obs.el * 180 / kPi, last_obs.range);
       }
+      std::this_thread::sleep_for(std::chrono::microseconds(500));
+      continue;
+    }
+
+    // ---- 姿态失配标定：目标静止时让云台强制匀速甩动（AIM_SLEW_TEST=<度/秒>）----
+    // 观测角 = 云台姿态 + 像素角；目标不动时它必须恒定。若它随云台速率线性偏移，
+    // 说明"换算用的姿态"和图像不同步（偏移量 = 速率 × 时间失配）。
+    static const char* slew_test = std::getenv("AIM_SLEW_TEST");
+    if (slew_test && fb.valid) {
+      static double slew_yaw = 1e9, slew_t = 0.0;
+      const double rate = std::atof(slew_test);
+      if (slew_yaw > 1e8) { slew_yaw = fb.yaw_deg; slew_t = t_now; }
+      const double dt = std::clamp(t_now - slew_t, 0.0, 0.05);
+      slew_t = t_now;
+      slew_yaw = wrap180(slew_yaw + rate * dt);
+      rmaim::Command cmd;
+      cmd.control = true;
+      cmd.fire = false;
+      cmd.yaw_deg = slew_yaw;
+      cmd.pitch_deg = fb.pitch_deg;
+      cmd.target_distance = est.current_range();
+      publish_and_stat(io, cmd, shared, g_stage, fresh);
       std::this_thread::sleep_for(std::chrono::microseconds(500));
       continue;
     }
@@ -711,7 +765,8 @@ int main(int argc, char** argv) {
           // 非环工况：只做速率限制（250°/s），挡住"单帧垃圾预测"把云台甩出去；
           // 平移靶本身的角速度只有 ~5°/s，250°/s 完全够用，不会拖慢对准。
           ring_des_ok = false;
-          const double vmax = est.acquiring() ? 600.0 : 250.0;
+          const double vmax = est.acquiring() ? cfg.aim.acquire_slew_dps
+                                              : cfg.aim.track_slew_dps;
           static double yaw_des_prev = 0.0, pitch_des_prev = 0.0;
           static double yaw_des_t = -1e9;
           if (t_now - yaw_des_t > 0.2) { yaw_des_prev = yaw_raw; pitch_des_prev = pitch_raw; }
@@ -771,6 +826,23 @@ int main(int argc, char** argv) {
         // 注：收敛期不需要额外"禁止开火"——瞄准点还没收到目标上时 yaw_err 本来就大，
         // 上面的 settled 门控已经会拦住（实测额外加 !acquiring() 会白丢射速）。
         cmd.fire = settled && sigma_ok && range_ok && fresh_ok && face_ok2 && window_ok;
+        static double dec_t = -1e9;
+        if (f_dec && (cmd.fire || t_now - dec_t > 0.01)) {
+          dec_t = t_now;
+          double p_span = 0, p_elstd = 0, p_hw = 0, p_hwmax = 0, p_hwgeo = 0;
+          int p_signs = 0;
+          bool p_det = false, p_lat = false;
+          est.ring_probe(p_span, p_elstd, p_hw, p_hwmax, p_hwgeo, p_signs, p_det, p_lat);
+          std::fprintf(f_dec,
+                       "%.6f,%.6f,%s,%.4f,%.4f,%.4f,%.3f,%.3f,%d,%.1f,%d,%d,"
+                       "%.4f,%.4f,%.4f,%.4f,%.4f,%d,%d,%d,%d\n",
+                       wall_sec(), t_now, pred.model_name, pred.model_sigma * 180.0 / kPi,
+                       pred.az * 180.0 / kPi, pred.el * 180.0 / kPi, yaw_des,
+                       fb.valid ? fb.yaw_deg : 0.0, cmd.fire ? 1 : 0, obs_age_ms,
+                       est.rotation_mode() ? 1 : 0, est.acquiring() ? 1 : 0,
+                       p_span, p_elstd, p_hw, p_hwmax, p_hwgeo, p_signs,
+                       p_det ? 1 : 0, p_lat ? 1 : 0, est.reset_count());
+        }
         g_gate.add(settled, sigma_ok, range_ok, fresh_ok, face_ok2, window_ok,
                    std::fabs(wrap180(yaw_des - fb.yaw_deg)));
         cmd.yaw_deg = yaw_cmd;

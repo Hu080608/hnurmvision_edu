@@ -83,6 +83,19 @@ class Estimator {
   void viz_faces(double face[4], double plate_deg[4], double& phase) const;
   // 诊断用：最近一次各模型的留出误差与频率
   const char* diag() const { return diag_; }
+  // 环判据中间量（调试/标定用；只在 RMAIM_DUMP 打开时被读）
+  void ring_probe(double& az_span, double& el_std, double& hw, double& hw_max, double& hw_geo,
+                  int& sign_changes, bool& detect, bool& latched) const {
+    az_span = probe_az_span_;
+    el_std = probe_el_std_;
+    hw = ring_half_width_;
+    hw_max = ring_hw_max_;
+    hw_geo = probe_hw_geo_;
+    sign_changes = probe_sign_changes_;
+    detect = probe_detect_;
+    latched = ring_latched_;
+  }
+  int reset_count() const { return reset_count_; }
 
  private:
   struct Fit {
@@ -125,6 +138,26 @@ class Estimator {
   static bool fit_track_line(const PlateTrack& tr, double& a, double& b);
   double last_batch_t_ = -1.0;   // 防止同一帧被重复处理（控制循环 1 kHz 会重复喂同一批）
   int hits_ = 0;
+  // ---- 换靶/换工况的快速检测与模型重建（"预测值大跳变 → 目标状态切换"）----
+  // prev_*：上一次成功的模型（CV 或 HARM），用于算"一步预测误差 innovation"。
+  // 为什么不用"2 帧外推残差"：换靶是阶跃，外推在 1~2 帧内就跟上了新位置，
+  // 残差只会尖峰一瞬；而"模型预测误差"在整段错误模型期间持续偏大 → 既可判阶跃又能持续确认。
+  Eigen::Vector3d prev_cu_ = Eigen::Vector3d::Zero();   // a,b(,c)：CV 时 c 恒 0
+  Eigen::Vector3d prev_cv_ = Eigen::Vector3d::Zero();
+  double prev_omega_ = 0.0;      // 0 = CV 模型
+  double prev_t_ref_ = 0.0;
+  double prev_holdout_ = 0.0;
+  bool prev_fit_ok_ = false;
+  double innov_bad_since_ = -1e9;   // innovation 连续超限的起始时刻
+  bool switch_reset_req_ = false;   // predict() 侧要求重建（下一帧观测时执行）
+  // 环工况：重建后先抑制 0.7 s（换靶瞬态的窗口统计不可信，避免"一进环就守着错的环中心"）
+  double ring_suppress_until_ = -1e9;
+  double ring_out_since_ = -1e9;    // 观测跑到环外持续了多久（快速退出环工况）
+  double probe_az_span_ = 0.0, probe_el_std_ = 0.0, probe_hw_geo_ = 0.0;
+  int probe_sign_changes_ = 0;
+  bool probe_detect_ = false;
+  int reset_count_ = 0;
+  double last_reset_t_ = -1e9;   // 上次重建的时刻（重建后要留出模型建立时间，否则会自触发死循环）
   const char* model_name_ = "none";
   double sigma_ = 1e3;
   double range_ = 0.0;

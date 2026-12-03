@@ -178,6 +178,11 @@ void Estimator::ekf_step(const std::vector<Observation>& batch) {
 void Estimator::reset() {
   for (auto& t : tracks_) t = PlateTrack{};
   obs_.clear();
+  prev_fit_ok_ = false;
+  innov_bad_since_ = -1e9;
+  switch_reset_req_ = false;
+  ring_suppress_until_ = -1e9;
+  ring_out_since_ = -1e9;
   hits_ = 0;
   model_name_ = "none";
   sigma_ = 1e3;
@@ -205,6 +210,8 @@ void Estimator::fast_ring_init(double t_now) {
 // 预测持续失灵 → 丢掉历史重新捕获（只保留最后一帧）。
 // 依据：本仿真里"换靶/换工况"时会出现一段预测点落在车体外的误判期（tup-vision-2023 描述过同一现象），与其让坏历史继续污染拟合，不如立刻重启（成本≈40 ms，收益是云台不再抖 10 s）。
 void Estimator::soft_reset(double t_now) {
+  ++reset_count_;
+  last_reset_t_ = t_now;
   if (!obs_.empty()) {
     Observation keep = obs_.back();
     obs_.clear();
@@ -227,6 +234,11 @@ void Estimator::soft_reset(double t_now) {
   ring_enter_t_ = -1e9;
   ring_last_evid_ = -1e9;
   acquire_until_ = t_now + 0.40;
+  // 换靶/换工况后：环工况判据要等 0.7 s（瞬态窗口统计不可信），并丢掉上一模型的记忆
+  ring_suppress_until_ = t_now + 0.70;
+  ring_out_since_ = -1e9;
+  prev_fit_ok_ = false;
+  innov_bad_since_ = -1e9;
   resid_ema_ = 0.0;
   resid_bad_since_ = -1e9;
   aim_prev_valid_ = false;
@@ -235,6 +247,49 @@ void Estimator::soft_reset(double t_now) {
 }
 
 void Estimator::add(const Observation& o) {
+  // predict() 侧要求重建（环工况退出等）→ 在这里做，避免在预测过程中改状态
+  if (switch_reset_req_) {
+    switch_reset_req_ = false;
+    soft_reset(o.t);
+    obs_.push_back(o);
+    ++hits_;
+    return;
+  }
+  // ---- ★ 换靶快速检测：用"上一帧模型"预测这一帧，误差持续偏大 = 目标状态已切换 ----
+  // 与下面的"2 帧外推残差"互补：外推只能抓到阶跃的那一两帧，
+  // 而整段错误模型期间（比如还在按上一个靶的正弦运动外推）模型误差会持续偏大。
+  // 实测（results/p170_01）：换到平移靶后模型仍按旧工况外推，误差 3~20° 持续 0.9 s 以上。
+  // 冷却：刚重建过就先让模型建立起来（≥0.8 s 或 ≥20 个新观测），否则会自我触发成死循环
+  // ——实测（results/p172_probe）没有冷却时平移靶段内重建 8 次，云台永远在原地打转。
+  if (prev_fit_ok_ && !rotation_mode_ && (o.t - last_reset_t_) > 0.80 &&
+      static_cast<int>(obs_.size()) >= 20 && (o.t - prev_t_ref_) < 0.30) {
+    const double dt = o.t - prev_t_ref_;
+    double pred = 0.0;
+    if (prev_omega_ > 0.0) {
+      pred = prev_cu_[0] + prev_cu_[1] * std::cos(prev_omega_ * dt) +
+             prev_cu_[2] * std::sin(prev_omega_ * dt);
+    } else {
+      pred = prev_cu_[0] + prev_cu_[1] * dt;
+    }
+    double e = o.az - pred;
+    const double PI2 = 3.14159265358979323846, TAU2 = 2 * PI2;
+    while (e > PI2) e -= TAU2;
+    while (e < -PI2) e += TAU2;
+    e = std::fabs(e);
+    const double sigma = std::max(0.0, prev_holdout_);
+    const double thr = std::max(0.035, 6.0 * sigma);   // 至少 2°，且 ≥6σ（σ 来自留出验证）
+    if (e > thr) {
+      if (innov_bad_since_ < 0.0) innov_bad_since_ = o.t;
+      else if (o.t - innov_bad_since_ > 0.06) {        // ≈7 帧确认，单帧离群点不会误触发
+        soft_reset(o.t);
+        obs_.push_back(o);
+        ++hits_;
+        return;
+      }
+    } else {
+      innov_bad_since_ = -1e9;
+    }
+  }
   // ---- 预测失灵监控：用"最近两帧外推"跟新观测比，残差持续偏大就判为换靶/工况切换 ----
   if (obs_.size() >= 2) {
     const Observation& b = obs_[obs_.size() - 1];
@@ -258,7 +313,7 @@ void Estimator::add(const Observation& o) {
       const double thr = rotation_mode_ ? 0.14 : 0.070;   // ≈8° / 4°
       if (resid_ema_ > thr) {
         if (resid_bad_since_ < 0.0) resid_bad_since_ = o.t;
-        else if (o.t - resid_bad_since_ > (rotation_mode_ ? 0.35 : 0.26)) {
+        else if (o.t - resid_bad_since_ > (rotation_mode_ ? 0.18 : 0.12)) {
           soft_reset(o.t); obs_.push_back(o); ++hits_; return;
         }
       } else {
@@ -644,6 +699,9 @@ Prediction Estimator::predict(double t_hit) {
         const double PI = 3.14159265358979323846, TAU = 2 * PI;
         while (dc > PI) dc -= TAU;
         while (dc < -PI) dc += TAU;
+        // 环中心/半宽必须慢变：环中心是"车体位置"，物理上不会 0.1 s 就变。
+        // 原来 0.06/帧（154 Hz → τ≈0.1 s）会让中心去"追"平移靶的往复扫动，
+        // 于是"观测跑出环带"这个与假设无关的判据永远不成立，误锁就无法退出。
         center_az_ += 0.06 * dc;
         ring_half_width_ += 0.06 * (h_new - ring_half_width_);
         center_el_ = 0.9 * center_el_ + 0.1 * (el_sum / m);
@@ -832,9 +890,32 @@ Prediction Estimator::predict(double t_hit) {
       }
       el_std = std::sqrt(var / en);
     }
-    const bool detect_now = cfg_.ring_mode_enable &&
-                            ((el_std > 0.004 && az_span < 0.25) ||
-                             (az_std > 0.004 && az_span < 0.20 && sign_changes >= 3));
+    // ---- 环工况的几何自洽约束（本轮新增）----
+    // 平坦的 4 板环：可见方位跨度最多约 2·atan(R/D)（R=0.212 m、D=2.6 m 时 ≈9.4°）；
+    // 平移靶的往复行程是 ±0.5 m / 3 m → 跨度 ≈20°（0.35 rad）。
+    // 实测（results/p170_01）：换到平移靶后 0.9~1.6 s 曾被判成 "ring"，云台按"守环中心"打，
+    // 那一段误差 0.5~3.5°；加跨度约束后不会再误锁。
+    const double hw_geo = (ring_range_med_ > 0.4)
+                              ? std::atan2(std::max(0.05, cfg_.ring_radius), ring_range_med_)
+                              : 0.08;
+    const bool ring_span_ok = az_span < std::max(0.25, 2.6 * hw_geo);
+    probe_az_span_ = az_span; probe_el_std_ = el_std; probe_hw_geo_ = hw_geo;
+    probe_sign_changes_ = sign_changes;
+    // ★ 历史长度闸门：刚重建后池化窗口里只有几帧，"方位跨度"当然很小 → 看起来就像自转靶，
+    //   于是"误锁环 → 几何不符退出 → 重建 → 历史又很短 → 再误锁"形成 2 s 周期死循环
+    //   （实测 results/p180_mult2：16 s 内 13 次重建）。要求窗口覆盖满 2.2 s 真实历史才允许判环。
+    const bool hist_ok = !obs_.empty() && (obs_.back().t - obs_.front().t) > 2.2;
+    // ★ 判环的主依据改为【俯仰抖动】：这是唯一"与环假设无关"的量。
+    // 实测三工况（results/p172_probe、p181）：
+    //   自转靶  el_std = 0.17~0.54°（0.003~0.0095 rad）
+    //   平移靶  el_std = 0.04~0.07°（0.0007~0.0012 rad）
+    //   静止靶  el_std = 0.017°   （0.0003 rad）
+    // 取阈值 0.0020 rad（0.115°）：与两侧都有 2~3 倍余量。
+    // 原来还有一条"方位抖动支路"，平移靶往复扫过时会被误判成自转（results/p180/181 里
+    // 平移靶段 ring 占比高达 26~47%，成绩从 95 掉到 60 以下），已删除。
+    const bool detect_now = cfg_.ring_mode_enable && (t_now > ring_suppress_until_) &&
+                            hist_ok && (t_now - last_reset_t_ > 1.0) && ring_span_ok &&
+                            el_std > 0.0020 && az_span < 0.25;
     if (detect_now) { ring_hold_until_ = t_now + 0.4; ring_last_evid_ = t_now; }
     const bool was_ring = rotation_mode_;
     if (!was_ring && detect_now) {
@@ -853,13 +934,44 @@ Prediction Estimator::predict(double t_hit) {
       ring_hw_t_ = t_now;
       ring_hw_max_ = std::max(ring_half_width_, ring_hw_max_ * 0.94);
     }
-    const bool ring_geom_ok = ring_hw_max_ > 0.026;        // >1.5°
-    const bool exit_evidence = ((az_span > 0.35) && (el_std < 0.003)) || !ring_geom_ok;
+    // 下界：小于 1.5° 不可能是环（是静止靶/噪声）；上界：摆动半宽远大于几何半宽也不是环
+    const bool ring_geom_ok = ring_hw_max_ > 0.026 &&
+                              ring_hw_max_ < std::max(0.09, 2.0 * hw_geo);
+    // 保持条件也要看"俯仰抖动"：没有俯仰摆动就根本不是自转靶（静止靶 el_std≈0.0003 rad）。
+    // 否则环工况一旦锁上就会粘在静止靶/平移靶上（实测 results/p183：静止靶 ring 占比 100%、
+    // 命中率 100%→96%）。阈值 0.0015 rad 比判环的 0.0020 略松，避免边界抖动。
+    const bool ring_el_ok = el_std > 0.0015;
+    const bool exit_evidence = ((az_span > 0.35) && (el_std < 0.003)) || !ring_geom_ok || !ring_el_ok;
     if (exit_evidence) ring_latched_ = false;
     if (detect_now && ring_geom_ok) ring_latched_ = true;
     rotation_mode_ = cfg_.ring_mode_enable && ring_latched_;
+    probe_detect_ = detect_now;
     if (rotation_mode_ && ring_hw_max_ < 0.02) ring_latched_ = false;   // 双保险
     if (rotation_mode_ != was_ring) aim_prev_valid_ = false;   // 切换瞬间不做平滑，避免拖慢收敛
+    // ---- 环工况快速退出：观测已经跑到"环"外面去了 → 当前不是自转靶（换靶/换工况）----
+    // 为什么需要：原来的退出口径是"3 s 方位跨度 >0.35 rad"，换靶要等 2~3 s；
+    // 而平移靶以 15°/s 扫过，离开 ±1.4·hw_geo 的环带只要 0.2~0.6 s。
+    if (rotation_mode_ && !obs_.empty()) {
+      double dz = obs_.back().az - center_az_;
+      while (dz > M_PI) dz -= 2 * M_PI;
+      while (dz < -M_PI) dz += 2 * M_PI;
+      // 与假设无关的判据：4 板环上任何一块板的方位都在 ±hw_geo 之内（几何事实），
+      // 平移靶会扫到 ±10°（2·hw_geo 以上）→ 只要观测持续跑出环带，就不是自转靶。
+      const double out_thr = 1.30 * std::max(ring_half_width_, hw_geo);
+      if (std::fabs(dz) > out_thr) {
+        if (ring_out_since_ < 0.0) ring_out_since_ = t_now;
+        else if (t_now - ring_out_since_ > 0.10) {
+          ring_latched_ = false;
+          rotation_mode_ = false;      // 只解闩，不清历史：这是"判据不符"，不是"目标换了"
+        }
+      } else {
+        ring_out_since_ = -1e9;
+      }
+    }
+    if (!rotation_mode_) ring_out_since_ = -1e9;
+    // 注：环工况退出时【不】重建历史。历史里是真实观测，只是"环假设"不成立；
+    // 重建会把窗口清空，反而让判据再次"看起来像环"→ 形成死循环（results/p180_mult2）。
+    // 真正的换靶由 add() 里的"模型一步预测误差"独立判定，两者不要耦合。
     (void)az_std; (void)az_span; (void)sign_changes;
   }
 
@@ -1469,6 +1581,13 @@ Prediction Estimator::predict(double t_hit) {
   if (!best) return out;
   model_name_ = best->name;
   sigma_ = best->holdout;
+  // 存下本帧模型：下一帧观测进 add() 时用它算"一步预测误差"，作为换靶判据
+  prev_cu_ = best->cu;
+  prev_cv_ = best->cv;
+  prev_omega_ = best->omega;
+  prev_t_ref_ = best->t_ref;
+  prev_holdout_ = best->holdout;
+  prev_fit_ok_ = true;
   const Eigen::Vector2d ae = eval(*best, t_hit);
   out.az = ae.x();
   out.el = ae.y();
