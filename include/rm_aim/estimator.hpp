@@ -85,7 +85,10 @@ class Estimator {
   const char* diag() const { return diag_; }
   // 环判据中间量（调试/标定用；只在 RMAIM_DUMP 打开时被读）
   void ring_probe(double& az_span, double& el_std, double& hw, double& hw_max, double& hw_geo,
-                  int& sign_changes, bool& detect, bool& latched) const {
+                  int& sign_changes, bool& detect, bool& latched,
+                  double* hw_fit = nullptr, double* center = nullptr) const {
+    if (hw_fit) *hw_fit = ring_hw_fit_;
+    if (center) *center = center_az_;
     az_span = probe_az_span_;
     el_std = probe_el_std_;
     hw = ring_half_width_;
@@ -96,6 +99,7 @@ class Estimator {
     latched = ring_latched_;
   }
   int reset_count() const { return reset_count_; }
+  int chase_switch_count() const { return chase_switches_; }   // 追板交接次数（诊断）
 
  private:
   struct Fit {
@@ -122,12 +126,13 @@ class Estimator {
     bool active = false;
     double az = 0, el = 0, t = 0;      // 最近一次观测
     double vaz = 0, vel = 0;           // 角速度（EMA）
+    double rng = 0.0;                  // 距离（时间平滑）：近侧板 ~2.86 m / 远侧板 ~3.20 m
     double t_first = 0;                // 本 track 起始时间（用于诊断/拟合跨度）
     double w = 0;                      // 最近一次的框宽（正对程度的直接度量）
     double w_max = 0;                  // 本 track 见过的最大框宽（=完全正对时的宽度）
     int n = 0, misses = 0;
     // 方位历史（环形缓冲）：用于最小二乘斜率 → 命中时刻外推比 EMA 稳得多（docs/07 §25）
-    static constexpr int kHistN = 20;
+    static constexpr int kHistN = 64;   // 0.5 s @124 Hz：二次/正弦外推需要更长的历史
     double h_t[kHistN] = {0};
     double h_az[kHistN] = {0};
     int h_n = 0, h_i = 0;
@@ -135,9 +140,22 @@ class Estimator {
   static constexpr int kMaxTracks = 4;
   PlateTrack tracks_[kMaxTracks];
   void update_tracks(const std::vector<Observation>& batch, double t);
-  static bool fit_track_line(const PlateTrack& tr, double& a, double& b);
+  static bool fit_track_line(const PlateTrack& tr, double& a, double& b, double* resid = nullptr);
   double last_batch_t_ = -1.0;   // 防止同一帧被重复处理（控制循环 1 kHz 会重复喂同一批）
   int hits_ = 0;
+  // ---- 追板（chase）：锁存当前追击的板编号 + 交接时刻 ----
+  int chase_id_ = -1;
+  double chase_since_ = -1e9;
+  int chase_switches_ = 0;
+  int chase_k_ = 0;                 // 当前追击板在环上的相位槽（0..3）
+  double chase_hold_until_ = -1e9;  // 交接后禁射截止时刻
+  double chase_face_ = -1.0;        // 当前追击板在"现在"的预测正对度（相位模型给的几何量）
+  bool chase_face_ok_ = false;
+  double ring_hw_geo_ = 0.08;   // 环的几何半宽 atan(R/D)（观测半宽被选样偏差压小，见 config.hpp）
+  double ring_hw_fit_ = 0.0;    // 由"方位+框宽"自洽反解出的振幅（不依赖框高测距）
+  bool ring_like_ = false;      // 窗口统计是否"像自转靶"（与锁存状态无关，用于抑制误重置）
+  double chase_blend_w_ = 0.0;  // 平滑交接的混合权重（做时间平滑，见 config.hpp）
+  bool fit_track_quad(const PlateTrack& tr, double t_now, double t_pred, double& az_out) const;
   // ---- 换靶/换工况的快速检测与模型重建（"预测值大跳变 → 目标状态切换"）----
   // prev_*：上一次成功的模型（CV 或 HARM），用于算"一步预测误差 innovation"。
   // 为什么不用"2 帧外推残差"：换靶是阶跃，外推在 1~2 帧内就跟上了新位置，

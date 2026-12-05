@@ -24,6 +24,7 @@
 #include <csignal>
 #include <cstdlib>
 #include <cstdio>
+#include <cstring>
 #include <algorithm>
 #include <deque>
 #include <mutex>
@@ -323,6 +324,25 @@ int main(int argc, char** argv) {
   // ---- 可视化开关（不需要改代码/重编译）----
   //   AIM_VIZ=1              → 弹 aim_viz 四区块窗口
   //   AIM_VIZ_SAVE=<目录>    → 只把画布周期存成 PNG（不弹窗，适合评测/写文档）
+  // 标定/对比用：环工况策略与追板交接阈值
+  if (const char* v = std::getenv("AIM_RING_STRATEGY")) cfg.aim.ring_strategy = v;
+  if (const char* v = std::getenv("AIM_CHASE_FACE")) cfg.aim.chase_switch_face = std::atof(v);
+  if (const char* v = std::getenv("AIM_FACE_MIN")) cfg.aim.ring_gate_face_min = std::atof(v);
+  if (const char* v = std::getenv("AIM_CHASE_RESID")) cfg.aim.chase_max_resid_deg = std::atof(v);
+  if (const char* v = std::getenv("AIM_CHASE_SLEW")) cfg.aim.chase_slew_dps = std::atof(v);
+  if (const char* v = std::getenv("AIM_FREEZE")) cfg.aim.chase_freeze_ms = std::atof(v);
+  if (const char* v = std::getenv("AIM_RING_EL_OFF")) cfg.aim.ring_el_offset_deg = std::atof(v);
+  if (const char* v = std::getenv("AIM_RING_TOL_SCALE")) cfg.aim.ring_gate_tol_scale = std::atof(v);
+  if (const char* v = std::getenv("AIM_PLL_GAIN")) cfg.aim.ring_pll_gain = std::atof(v);
+  if (const char* v = std::getenv("AIM_STAT_GAIN")) cfg.aim.ring_stat_gain = std::atof(v);
+  if (const char* v = std::getenv("AIM_DET_BIAS")) cfg.aim.det_bias_correct = std::atoi(v) != 0;
+  if (const char* v = std::getenv("AIM_BLEND")) cfg.aim.chase_blend = std::atoi(v) != 0;
+  if (const char* v = std::getenv("AIM_JUMP_PEN")) cfg.aim.chase_jump_penalty = std::atof(v);
+  if (const char* v = std::getenv("AIM_ACCEL")) cfg.aim.chase_accel_dps2 = std::atof(v);
+  if (const char* v = std::getenv("AIM_CHASE_3D")) cfg.aim.chase_use_3d = std::atoi(v) != 0;
+  if (const char* v = std::getenv("AIM_AGREE_GATE")) cfg.aim.chase_agree_gate_deg = std::atof(v);
+  if (const char* v = std::getenv("AIM_AGREE_FUSE")) cfg.aim.chase_agree_fuse_deg = std::atof(v);
+  if (const char* v = std::getenv("AIM_CHASE_QUAD")) cfg.aim.chase_quadratic = std::atoi(v) != 0;
   if (const char* v = std::getenv("AIM_ATT_LAG"))       // 标定用（ms）
     cfg.aim.attitude_lag_ms = std::atof(v);
   if (const char* v = std::getenv("AIM_ACQ_SLEW"))      // 标定/对比用
@@ -776,11 +796,26 @@ int main(int argc, char** argv) {
         if (est.rotation_mode()) {
           const bool acq = est.acquiring();
           if (!ring_des_ok) { ring_yaw_des = yaw_raw; ring_pitch_des = pitch_raw; ring_des_ok = true; }
-          const double vmax_yaw = acq ? 260.0 : 45.0;     // °/s：收敛期给足，稳态压死
-          const double vmax_pit = acq ? 160.0 : 25.0;
-          double d = wrap180(yaw_raw - ring_yaw_des);
-          d = std::clamp(d, -vmax_yaw * dtc, vmax_yaw * dtc);
-          ring_yaw_des = wrap180(ring_yaw_des + d);
+          // 追板（chase）每次交接瞄准点要跳 ~6°（相邻两板的方位差），
+          // 若沿用"稳态 45°/s"的限速，每次交接要 0.13 s 在赶路，这段时间全部打空。
+          // 所以追板策略单独给足限速；其它环形策略仍然压死（守驻留点本质是常量，不需要快）。
+          const bool chasing = std::strcmp(est.current_model(), "ringchs") == 0 ||
+                               std::strcmp(est.current_model(), "ringc3d") == 0;
+          const double vmax_yaw = acq ? 260.0
+                                      : (chasing ? cfg.aim.chase_slew_dps : 45.0);   // °/s
+          const double vmax_pit = acq ? 160.0 : (chasing ? 80.0 : 25.0);
+          // ★ 加速度限制：交接回摆时瞄准点会"折返"，只做速率限制的话方角会让伺服过冲。
+          //   这里用二阶整形（速率 + 加速度上限），把折返磨成圆弧。
+          static double ring_yaw_vel = 0.0;
+          const double v_want = std::clamp(wrap180(yaw_raw - ring_yaw_des) / std::max(1e-4, dtc),
+                                          -vmax_yaw, vmax_yaw);
+          const double amax = cfg.aim.chase_accel_dps2;
+          if (amax > 1.0) {
+            ring_yaw_vel += std::clamp(v_want - ring_yaw_vel, -amax * dtc, amax * dtc);
+          } else {
+            ring_yaw_vel = v_want;
+          }
+          ring_yaw_des = wrap180(ring_yaw_des + ring_yaw_vel * dtc);
           double dp = std::clamp(pitch_raw - ring_pitch_des, -vmax_pit * dtc, vmax_pit * dtc);
           ring_pitch_des += dp;
           yaw_des = ring_yaw_des;
@@ -843,29 +878,58 @@ int main(int argc, char** argv) {
 
         rmaim::Command cmd;
         cmd.control = true;
-        const bool face_ok2 = pred.face_on > 0.55;   // 环模型：板不够正对就别打
+        // 环模型：板不够正对就别打（斜着看时板的有效角宽按 |cos| 缩小，
+        // 追板时这个门限决定"什么时候值得开火"）
+        const bool face_ok2 = pred.face_on > cfg.aim.ring_gate_face_min;
         // ★ 命中时刻对齐门控：环工况下必须"子弹到达时某块板正好会经过瞄准点"才开火
         const bool window_ok = pred.fire_window;
         if (est.rotation_mode()) { ++g_win_total; if (window_ok) ++g_win_open; }
         // 注：收敛期不需要额外"禁止开火"——瞄准点还没收到目标上时 yaw_err 本来就大，
         // 上面的 settled 门控已经会拦住（实测额外加 !acquiring() 会白丢射速）。
-        cmd.fire = settled && sigma_ok && range_ok && fresh_ok && face_ok2 && window_ok;
+        // 开火门控模式（AIM_FIRE_MODE）：
+        //   0 = 全部门控（默认）
+        //   1 = 只保留物理门控（距离/新帧），一直按最大射频打
+        //   2 = 保留"云台已到位"(settled)，其余放开的（用来判断 face/window 两个门控是否值得）
+        static const int fire_mode = [] {
+          const char* e = std::getenv("AIM_FIRE_MODE");
+          return e ? std::atoi(e) : 0;
+        }();
+        bool allow = settled && sigma_ok && range_ok && fresh_ok && face_ok2 && window_ok;
+        if (fire_mode >= 1) allow = range_ok && fresh_ok && sigma_ok;
+        if (fire_mode == 2) allow = range_ok && fresh_ok && sigma_ok && settled;
+        // ★ 环工况默认"打满射频"（实测 results/p233）：追板时瞄准点本来就在连续移动，
+        //   settled/face/window 这些门控会成串地把射频压到 7 发/s，实测
+        //   打满 9.3 发/s × 47% 命中 = 44 DPS，比 7.0 发/s × 55% = 38 DPS 更划算。
+        //   静止/平移靶不吃这一套：它们本来就贴着 9.5 发/s 上限，settled 保护的是换靶甩动。
+        static const bool ring_always = [] {
+          const char* e = std::getenv("AIM_RING_ALWAYS_FIRE");
+          return e == nullptr || std::atoi(e) != 0;
+        }();
+        if (fire_mode == 0 && est.rotation_mode() && ring_always)
+          allow = range_ok && fresh_ok && sigma_ok;
+        cmd.fire = allow;
         static double dec_t = -1e9;
-        if (f_dec && (cmd.fire || t_now - dec_t > 0.01)) {
+        if (f_dec && t_now - dec_t > 0.004) {   // 固定 4 ms 采样（不能"开火必写"，否则统计有偏）
           dec_t = t_now;
           double p_span = 0, p_elstd = 0, p_hw = 0, p_hwmax = 0, p_hwgeo = 0;
           int p_signs = 0;
           bool p_det = false, p_lat = false;
-          est.ring_probe(p_span, p_elstd, p_hw, p_hwmax, p_hwgeo, p_signs, p_det, p_lat);
+          double p_hwfit = 0, p_center = 0;
+          est.ring_probe(p_span, p_elstd, p_hw, p_hwmax, p_hwgeo, p_signs, p_det, p_lat,
+                         &p_hwfit, &p_center);
           std::fprintf(f_dec,
                        "%.6f,%.6f,%s,%.4f,%.4f,%.4f,%.3f,%.3f,%d,%.1f,%d,%d,"
-                       "%.4f,%.4f,%.4f,%.4f,%.4f,%d,%d,%d,%d\n",
+                       "%.4f,%.4f,%.4f,%.4f,%.4f,%d,%d,%d,%d,%.3f,%.3f,%d,"
+                       "%d,%d,%d,%d,%d,%d,%.4f,%.4f\n",
                        wall_sec(), t_now, pred.model_name, pred.model_sigma * 180.0 / kPi,
                        pred.az * 180.0 / kPi, pred.el * 180.0 / kPi, yaw_des,
                        fb.valid ? fb.yaw_deg : 0.0, cmd.fire ? 1 : 0, obs_age_ms,
                        est.rotation_mode() ? 1 : 0, est.acquiring() ? 1 : 0,
                        p_span, p_elstd, p_hw, p_hwmax, p_hwgeo, p_signs,
-                       p_det ? 1 : 0, p_lat ? 1 : 0, est.reset_count());
+                       p_det ? 1 : 0, p_lat ? 1 : 0, est.reset_count(),
+                       pred.face_on, pred.fire_margin, est.chase_switch_count(),
+                       settled ? 1 : 0, sigma_ok ? 1 : 0, range_ok ? 1 : 0, fresh_ok ? 1 : 0,
+                       face_ok2 ? 1 : 0, window_ok ? 1 : 0, p_hwfit, p_center);
         }
         g_gate.add(settled, sigma_ok, range_ok, fresh_ok, face_ok2, window_ok,
                    std::fabs(wrap180(yaw_des - fb.yaw_deg)));

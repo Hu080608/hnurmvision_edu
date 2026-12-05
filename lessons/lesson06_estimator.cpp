@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <string>
 #include <cmath>
+#include <cstdlib>
 #include <string>
 
 namespace rmaim {
@@ -235,7 +236,7 @@ void Estimator::soft_reset(double t_now) {
   ring_last_evid_ = -1e9;
   acquire_until_ = t_now + 0.40;
   // 换靶/换工况后：环工况判据要等 0.7 s（瞬态窗口统计不可信），并丢掉上一模型的记忆
-  ring_suppress_until_ = t_now + 0.70;
+  ring_suppress_until_ = t_now + 0.40;   // 原 0.70：捕获期太长（15 s 窗口里开头就有 1 s 跑在 CV/HARM）
   ring_out_since_ = -1e9;
   prev_fit_ok_ = false;
   innov_bad_since_ = -1e9;
@@ -246,7 +247,14 @@ void Estimator::soft_reset(double t_now) {
   hits_ = 0;
 }
 
-void Estimator::add(const Observation& o) {
+void Estimator::add(const Observation& o_in) {
+  // 检测框中心的姿态偏差校正（见 config.hpp 的 det_bias_* 说明）
+  Observation o = o_in;
+  if (cfg_.det_bias_correct) {
+    const double f = (o.w_max > 1.0) ? std::clamp(o.w_px / o.w_max, 0.0, 1.0) : 1.0;
+    const double bias_deg = cfg_.det_bias_offset + cfg_.det_bias_slope * f;
+    o.az -= bias_deg * 3.14159265358979323846 / 180.0;
+  }
   // predict() 侧要求重建（环工况退出等）→ 在这里做，避免在预测过程中改状态
   if (switch_reset_req_) {
     switch_reset_req_ = false;
@@ -261,7 +269,9 @@ void Estimator::add(const Observation& o) {
   // 实测（results/p170_01）：换到平移靶后模型仍按旧工况外推，误差 3~20° 持续 0.9 s 以上。
   // 冷却：刚重建过就先让模型建立起来（≥0.8 s 或 ≥20 个新观测），否则会自我触发成死循环
   // ——实测（results/p172_probe）没有冷却时平移靶段内重建 8 次，云台永远在原地打转。
-  if (prev_fit_ok_ && !rotation_mode_ && (o.t - last_reset_t_) > 0.80 &&
+  // ★ ring_like_ 时不做"换靶"判定：CV/HARM 本来就追不了自转靶，预测误差大属正常，
+  //   若因此反复重置，环工况会在"掉出→重置→等历史→再锁"之间死循环（实测 15 s 内重置 11 次）。
+  if (prev_fit_ok_ && !rotation_mode_ && !ring_like_ && (o.t - last_reset_t_) > 0.80 &&
       static_cast<int>(obs_.size()) >= 20 && (o.t - prev_t_ref_) < 0.30) {
     const double dt = o.t - prev_t_ref_;
     double pred = 0.0;
@@ -311,7 +321,7 @@ void Estimator::add(const Observation& o) {
       // 环工况里"换板"本身就会产生大残差，所以阈值放宽（否则会误判成换靶 → 反复重置 → 云台抖）；
       // 平移靶的半遮挡也会造成大残差 → 4° 阈值 + 0.26 s 持续才判失灵（实测 3°/0.22 s 会误重置）
       const double thr = rotation_mode_ ? 0.14 : 0.070;   // ≈8° / 4°
-      if (resid_ema_ > thr) {
+      if (resid_ema_ > thr && !ring_like_) {   // ring_like 时不判换靶（见上：CV/HARM 追不了自转靶）
         if (resid_bad_since_ < 0.0) resid_bad_since_ = o.t;
         else if (o.t - resid_bad_since_ > (rotation_mode_ ? 0.18 : 0.12)) {
           soft_reset(o.t); obs_.push_back(o); ++hits_; return;
@@ -404,29 +414,47 @@ void Estimator::update_tracks(const std::vector<Observation>& batch, double t) {
   for (const auto& o : batch) {
     int best = -1;
     double best_d = 1e9;
+    double dt_best = 0.0;
     for (int i = 0; i < kMaxTracks; ++i) {
       if (!tracks_[i].active) continue;
       const double dt = t - tracks_[i].t;
       if (dt > 3.0) continue;
       const double pa = tracks_[i].az + tracks_[i].vaz * dt;
       const double pe = tracks_[i].el + tracks_[i].vel * dt;
-      const double d = std::fabs(wrap(o.az - pa)) + std::fabs(o.el - pe) + 0.6 * std::fabs(dt);
-      if (d < best_d) { best_d = d; best = i; }
+      // 关联代价只看"新息"（实测值 vs 该轨道的线性预测），时间因素放到门限里去放大。
+      // ★ 原来的写法把 0.6·dt 加在代价里、门限却固定在 0.015 rad：间隔 20 ms 就吃掉 0.012 rad，只剩 0.17° 的位置余量 → 轨道频繁配不上、被反复重建 →
+      //   ① 方位历史被清空，二次外推失效；② w_max 退化成"当前宽度"，face 恒等于 1（门控失效）。
+      const double d = std::fabs(wrap(o.az - pa)) + std::fabs(o.el - pe);
+      if (d < best_d) { best_d = d; best = i; dt_best = dt; }
     }
-    const double gate = 0.015;   // ≈0.86°：环上两块板在过零附近会靠得很近，门太宽会互相串台
+    // 门限随该轨道的"年龄"增长：0.9 rad/s(≈51°/s) 覆盖环上最大方位速率(~9°/s)并留足余量
+    const double gate = 0.020 + 0.9 * std::max(0.0, dt_best);
     if (best >= 0 && best_d < gate && !used[best]) {
       auto& tr = tracks_[best];
       const double dt = std::max(1e-4, t - tr.t);
       tr.vaz = 0.6 * tr.vaz + 0.4 * wrap(o.az - tr.az) / dt;
       tr.vel = 0.6 * tr.vel + 0.4 * (o.el - tr.el) / dt;
       tr.az = o.az; tr.el = o.el; tr.t = t; tr.w = o.w_px;
-      tr.w_max = std::max(tr.w_max, o.w_px);
+      tr.rng = (tr.rng > 0.1) ? (0.85 * tr.rng + 0.15 * o.range) : o.range;
+      // ★ w_max 必须缓慢衰减，不能单调不减：一次异常大框会把 w_max 永久抬高， 于是 face = w/w_max 从此被压低 → 交接判据失真 → "偶尔出现、之后一直差"。
+      tr.w_max = std::max(o.w_px, tr.w_max * 0.998);
       tr.h_t[tr.h_i] = t;                       // 方位历史（最小二乘用）
       tr.h_az[tr.h_i] = o.az;
       tr.h_i = (tr.h_i + 1) % PlateTrack::kHistN;
       if (tr.h_n < PlateTrack::kHistN) ++tr.h_n;
       ++tr.n; tr.misses = 0;
       used[best] = true;
+      // 轨道被污染（历史残差过大）→ 只保留最近两帧重开，避免坏历史持续污染预测
+      if (tr.h_n >= 8) {
+        double fa = 0.0, fb = 0.0, rs = 0.0;
+        if (fit_track_line(tr, fa, fb, &rs) && rs > 0.030) {   // >1.7°
+          const double az1 = tr.h_az[(tr.h_i - 1 + PlateTrack::kHistN) % PlateTrack::kHistN];
+          const double t1 = tr.h_t[(tr.h_i - 1 + PlateTrack::kHistN) % PlateTrack::kHistN];
+          tr.h_i = 0; tr.h_n = 0;
+          tr.h_t[0] = t1; tr.h_az[0] = az1; tr.h_i = 1; tr.h_n = 1;
+          tr.vaz = 0.0;
+        }
+      }
     } else {
       // 新建/复用一条最"旧"的 track
       int slot = -1;
@@ -445,7 +473,7 @@ void Estimator::update_tracks(const std::vector<Observation>& batch, double t) {
         auto& tr = tracks_[slot];
         tr.active = true;
         tr.az = o.az; tr.el = o.el; tr.t = t; tr.t_first = t; tr.w = o.w_px; tr.w_max = o.w_px;
-        tr.vaz = 0; tr.vel = 0; tr.n = 1; tr.misses = 0;
+        tr.vaz = 0; tr.vel = 0; tr.n = 1; tr.misses = 0; tr.rng = o.range;
         tr.h_n = 1; tr.h_i = 1; tr.h_t[0] = t; tr.h_az[0] = o.az;
         used[slot] = true;
       }
@@ -462,7 +490,7 @@ void Estimator::update_tracks(const std::vector<Observation>& batch, double t) {
 
 // 最小二乘拟合方位斜率：取最近 min(h_n,16) 个样本，要求时间跨度 ≥15 ms。
 // 为什么不用 EMA：过零点附近板上角速度最大（hw·ω≈8°/s），EMA 被关键点/框中心抖动污染，外推 0.15 s 就会产生 ~1° 误差，正好等于板半宽 → 一半的弹打空
-bool Estimator::fit_track_line(const PlateTrack& tr, double& a, double& b) {
+bool Estimator::fit_track_line(const PlateTrack& tr, double& a, double& b, double* resid) {
   const int N = std::min(tr.h_n, 16);
   if (N < 4) return false;
   const int HN = PlateTrack::kHistN;
@@ -488,7 +516,76 @@ bool Estimator::fit_track_line(const PlateTrack& tr, double& a, double& b) {
   if (std::fabs(den) < 1e-12) return false;
   b = (n * stz - st * sz) / den;
   a = (sz - b * st) / n - b * t_new;
+  if (resid) {                                  // 拟合残差 RMS（供"轨道被污染就重开"用）
+    double e2 = 0.0;
+    int m2 = 0;
+    for (int k = 0; k < N; ++k) {
+      const int idx = ((tr.h_i - 1 - k) % HN + HN) % HN;
+      const double tk = tr.h_t[idx];
+      if (!std::isfinite(tk) || tk <= 0.0) continue;
+      const double d = tr.h_az[idx] - (a + b * tk);
+      e2 += d * d;
+      ++m2;
+    }
+    *resid = (m2 > 2) ? std::sqrt(e2 / static_cast<double>(m2)) : 0.0;
+  }
   return std::isfinite(a) && std::isfinite(b);
+}
+
+// 板方位历史 → 命中时刻的方位（二次外推）。为什么不用线性：板在环上转，"方位-时间"是正弦，
+// 过转向点（方位极大/极小）时线性外推会给出方向相反的提前量；
+// 二次外推能跟住转向点附近，而那些位置正好是板接近正对/背对的时刻。
+bool Estimator::fit_track_quad(const PlateTrack& tr, double t_now, double t_pred,
+                               double& az_out) const {
+  const int N = std::min(tr.h_n, PlateTrack::kHistN);
+  if (N < 6) return false;
+  const int HN = PlateTrack::kHistN;
+  double t_new = -1e18, t_old = 1e18;
+  for (int k = 0; k < N; ++k) {
+    const int idx = ((tr.h_i - 1 - k) % HN + HN) % HN;
+    const double tk = tr.h_t[idx];
+    if (!std::isfinite(tk) || tk <= 0.0) continue;
+    t_new = std::max(t_new, tk);
+    t_old = std::min(t_old, tk);
+  }
+  if (!(t_new > t_old) || t_new - t_old < 0.10) return false;   // 跨度太短不拟合
+  // 正规方程解 [1, τ, τ²]（τ 相对 t_now）
+  double A[3][3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}};
+  double B[3] = {0, 0, 0};
+  int used = 0;
+  for (int k = 0; k < N; ++k) {
+    const int idx = ((tr.h_i - 1 - k) % HN + HN) % HN;
+    const double tk = tr.h_t[idx];
+    if (!std::isfinite(tk) || tk <= 0.0) continue;
+    if (tk < t_now - 0.60) continue;          // 只用最近 0.6 s：太长会把转向点平均掉
+    const double tau = tk - t_now;
+    const double r[3] = {1.0, tau, tau * tau};
+    for (int i = 0; i < 3; ++i) {
+      for (int j = 0; j < 3; ++j) A[i][j] += r[i] * r[j];
+      B[i] += r[i] * tr.h_az[idx];
+    }
+    ++used;
+  }
+  if (used < 6) return false;
+  // 3x3 高斯消元
+  double M[3][4];
+  for (int i = 0; i < 3; ++i) { for (int j = 0; j < 3; ++j) M[i][j] = A[i][j]; M[i][3] = B[i]; }
+  for (int c = 0; c < 3; ++c) {
+    int piv = c;
+    for (int r = c + 1; r < 3; ++r) if (std::fabs(M[r][c]) > std::fabs(M[piv][c])) piv = r;
+    if (std::fabs(M[piv][c]) < 1e-12) return false;
+    if (piv != c) for (int j = 0; j < 4; ++j) std::swap(M[c][j], M[piv][j]);
+    for (int r = 0; r < 3; ++r) {
+      if (r == c) continue;
+      const double f = M[r][c] / M[c][c];
+      for (int j = c; j < 4; ++j) M[r][j] -= f * M[c][j];
+    }
+  }
+  const double c0 = M[0][3] / M[0][0], c1 = M[1][3] / M[1][1], c2 = M[2][3] / M[2][2];
+  const double tau_h = t_pred - t_now;
+  if (std::fabs(tau_h) > 0.4) return false;
+  az_out = c0 + c1 * tau_h + c2 * tau_h * tau_h;
+  return std::isfinite(az_out);
 }
 
 void Estimator::viz_faces(double face[4], double plate_deg[4], double& phase) const {
@@ -690,9 +787,22 @@ Prediction Estimator::predict(double t_hit) {
       el_sum += o.el;
       ++m;
     }
+    // ---- 环中心：整圈均值（无偏）----
+    double c_mean = 0.0;
+    int c_n = 0;
+    if (cfg_.ring_center_full_rev) {
+      const double t_c = t_now - std::max(3.2, cfg_.ring_center_win_s);
+      for (const auto& o : obs_) {
+        if (o.t < t_c) continue;
+        c_mean += o.az;
+        ++c_n;
+      }
+      if (c_n > 20) c_mean /= static_cast<double>(c_n);
+    }
     if (m >= 10 && hi > lo) {
-      const double c_new = 0.5 * (lo + hi);
+      const double c_new = (c_n > 20) ? c_mean : 0.5 * (lo + hi);
       const double h_new = std::clamp(0.5 * (hi - lo), 0.008, 0.30);
+      const double lo = c_new - h_new, hi = c_new + h_new;
       if (rotation_mode_ && t_now > acquire_until_ && ring_half_width_ > 1e-4) {
         // 稳态：瞄准点在环工况下本质是常量 → 强平滑，避免跟着噪声/离群帧跳（这就是云台抖的主因）
         double dc = c_new - center_az_;
@@ -702,8 +812,8 @@ Prediction Estimator::predict(double t_hit) {
         // 环中心/半宽必须慢变：环中心是"车体位置"，物理上不会 0.1 s 就变。
         // 原来 0.06/帧（154 Hz → τ≈0.1 s）会让中心去"追"平移靶的往复扫动，
         // 于是"观测跑出环带"这个与假设无关的判据永远不成立，误锁就无法退出。
-        center_az_ += 0.06 * dc;
-        ring_half_width_ += 0.06 * (h_new - ring_half_width_);
+        center_az_ += cfg_.ring_stat_gain * dc;
+        ring_half_width_ += cfg_.ring_stat_gain * (h_new - ring_half_width_);
         center_el_ = 0.9 * center_el_ + 0.1 * (el_sum / m);
       } else {
         center_az_ = c_new;
@@ -898,13 +1008,63 @@ Prediction Estimator::predict(double t_hit) {
     const double hw_geo = (ring_range_med_ > 0.4)
                               ? std::atan2(std::max(0.05, cfg_.ring_radius), ring_range_med_)
                               : 0.08;
-    const bool ring_span_ok = az_span < std::max(0.25, 2.6 * hw_geo);
+    double az_span_short = 0.0;
+    {
+      double lo1 = 1e9, hi1 = -1e9;
+      for (const auto& o : obs_) {
+        if (o.t < t_now - 1.0) continue;
+        lo1 = std::min(lo1, o.az);
+        hi1 = std::max(hi1, o.az);
+      }
+      az_span_short = (hi1 > lo1) ? (hi1 - lo1) : 0.0;
+    }
+    const bool ring_span_ok = (az_span < std::max(0.25, 2.6 * hw_geo)) ||
+                              (az_span_short < 0.20 && el_std > 0.0020);
+    const std::size_t win_n = obs_.size(); (void)win_n;
     probe_az_span_ = az_span; probe_el_std_ = el_std; probe_hw_geo_ = hw_geo;
+    ring_hw_geo_ = hw_geo;
+    // ---- 振幅自洽：h_i = |δ_i| / √(1 − face_w,i²)，face_w 由框宽给出 ----
+    if (cfg_.ring_amp_selfcal) {
+      std::vector<double> ws, hs;
+      ws.reserve(win_n); hs.reserve(win_n);
+      for (const auto& o : obs_) {
+        if (o.t < t_now - 2.5 || o.w_max <= 1.0 || o.w_px <= 1.0) continue;
+        ws.push_back(o.w_px);
+        hs.push_back(std::fabs(std::remainder(o.az - center_az_, 2 * kPi)));
+      }
+      if (ws.size() >= 30) {
+        std::vector<double> ws_sorted = ws;
+        const std::size_t k95 = static_cast<std::size_t>(0.95 * (ws_sorted.size() - 1));
+        std::nth_element(ws_sorted.begin(), ws_sorted.begin() + k95, ws_sorted.end());
+        const double w_ref = std::max(1.0, ws_sorted[k95]);
+        std::vector<double> hv;
+        hv.reserve(hs.size());
+        for (std::size_t i = 0; i < hs.size(); ++i) {
+          const double fw = std::clamp(ws[i] / w_ref, 0.0, 1.0);
+          const double s = std::sqrt(std::max(1e-3, 1.0 - fw * fw));   // √(1−face²)
+          const double hi = hs[i] / s;
+          if (hi > 0.005 && hi < 0.30) hv.push_back(hi);
+        }
+        if (hv.size() >= 20) {
+          std::nth_element(hv.begin(), hv.begin() + hv.size() / 2, hv.end());
+          const double h_raw = hv[hv.size() / 2];
+          if (ring_hw_fit_ < 1e-4) {
+            ring_hw_fit_ = h_raw;                    // 首次直接取
+          } else {
+            const double al = std::clamp(cfg_.ring_hw_fit_alpha, 0.002, 1.0);
+            ring_hw_fit_ += al * (h_raw - ring_hw_fit_);
+          }
+        }
+      }
+    }
     probe_sign_changes_ = sign_changes;
     // ★ 历史长度闸门：刚重建后池化窗口里只有几帧，"方位跨度"当然很小 → 看起来就像自转靶，
     //   于是"误锁环 → 几何不符退出 → 重建 → 历史又很短 → 再误锁"形成 2 s 周期死循环
     //   （实测 results/p180_mult2：16 s 内 13 次重建）。要求窗口覆盖满 2.2 s 真实历史才允许判环。
-    const bool hist_ok = !obs_.empty() && (obs_.back().t - obs_.front().t) > 2.2;
+    // 重新上锁所需历史：判据本身用 1.3 s 窗口，2.2 s 过于保守（掉出后要等太久才能再锁）
+    const bool hist_ok = !obs_.empty() && (obs_.back().t - obs_.front().t) > 0.6;
+    // "像自转靶"（与锁存无关）：俯仰有摆动、方位跨度小 —— 用于抑制把自转靶当"换靶"去重置
+    ring_like_ = (el_std > 0.0020 && az_span < 0.25);
     // ★ 判环的主依据改为【俯仰抖动】：这是唯一"与环假设无关"的量。
     // 实测三工况（results/p172_probe、p181）：
     //   自转靶  el_std = 0.17~0.54°（0.003~0.0095 rad）
@@ -914,7 +1074,7 @@ Prediction Estimator::predict(double t_hit) {
     // 原来还有一条"方位抖动支路"，平移靶往复扫过时会被误判成自转（results/p180/181 里
     // 平移靶段 ring 占比高达 26~47%，成绩从 95 掉到 60 以下），已删除。
     const bool detect_now = cfg_.ring_mode_enable && (t_now > ring_suppress_until_) &&
-                            hist_ok && (t_now - last_reset_t_ > 1.0) && ring_span_ok &&
+                            hist_ok && (t_now - last_reset_t_ > 0.50) && ring_span_ok &&
                             el_std > 0.0020 && az_span < 0.25;
     if (detect_now) { ring_hold_until_ = t_now + 0.4; ring_last_evid_ = t_now; }
     const bool was_ring = rotation_mode_;
@@ -940,7 +1100,7 @@ Prediction Estimator::predict(double t_hit) {
     // 保持条件也要看"俯仰抖动"：没有俯仰摆动就根本不是自转靶（静止靶 el_std≈0.0003 rad）。
     // 否则环工况一旦锁上就会粘在静止靶/平移靶上（实测 results/p183：静止靶 ring 占比 100%、
     // 命中率 100%→96%）。阈值 0.0015 rad 比判环的 0.0020 略松，避免边界抖动。
-    const bool ring_el_ok = el_std > 0.0015;
+    const bool ring_el_ok = el_std > cfg_.ring_hold_el_std;
     const bool exit_evidence = ((az_span > 0.35) && (el_std < 0.003)) || !ring_geom_ok || !ring_el_ok;
     if (exit_evidence) ring_latched_ = false;
     if (detect_now && ring_geom_ok) ring_latched_ = true;
@@ -951,7 +1111,15 @@ Prediction Estimator::predict(double t_hit) {
     // ---- 环工况快速退出：观测已经跑到"环"外面去了 → 当前不是自转靶（换靶/换工况）----
     // 为什么需要：原来的退出口径是"3 s 方位跨度 >0.35 rad"，换靶要等 2~3 s；
     // 而平移靶以 15°/s 扫过，离开 ±1.4·hw_geo 的环带只要 0.2~0.6 s。
-    if (rotation_mode_ && !obs_.empty()) {
+    // ★ 默认【关闭】：实测开着它会让环工况在 15 s 内掉出 3 次、占空比只有 71%，
+    //   而掉出期间用的是 CV/HARM —— 根本追不了自转靶，等于空转（AIM_RING_EXIT=1 可开）。
+    //   真正的"换靶解闩"由 exit_evidence（方位跨度>20° 且无俯仰抖动）和
+    //   add() 里的"模型一步预测误差"负责，够用了。
+    static const bool ring_exit_enable = [] {
+      const char* e = std::getenv("AIM_RING_EXIT");
+      return e != nullptr && std::atoi(e) != 0;
+    }();
+    if (ring_exit_enable && rotation_mode_ && !obs_.empty()) {
       double dz = obs_.back().az - center_az_;
       while (dz > M_PI) dz -= 2 * M_PI;
       while (dz < -M_PI) dz += 2 * M_PI;
@@ -981,7 +1149,16 @@ Prediction Estimator::predict(double t_hit) {
     const double w = std::max(0.2, cfg_.ring_omega);
     if (!obs_.empty()) {
       const double delta = obs_.back().az - center_az_;
-      const double psi_c = std::acos(std::clamp(delta / hw, -1.0, 1.0));
+      // ★ 相位必须用【几何半宽】解：δ = hw_geo·cos(ψ) 才是物理关系；
+      //   用被压小的观测半宽会让 |δ/hw|>1 被 clamp，相位在最需要精度的侧翼直接饱和。
+      const double hw_pll = (cfg_.ring_amp_selfcal && ring_hw_fit_ > 1e-4)
+                                ? std::clamp(ring_hw_fit_, hw * cfg_.ring_amp_scale_min,
+                                             hw * cfg_.ring_amp_scale_max)
+                                : (cfg_.ring_aim_geo_hw
+                                       ? std::clamp(ring_hw_geo_, hw,
+                                                    hw * cfg_.ring_aim_hw_scale_max)
+                                       : hw);
+      const double psi_c = std::acos(std::clamp(delta / hw_pll, -1.0, 1.0));
       const double t_o = obs_.back().t;
       if (!pll_inited_) {
         pll_psi_ = psi_c; pll_t_ = t_o; pll_omega_ = w; pll_inited_ = true;
@@ -997,7 +1174,7 @@ Prediction Estimator::predict(double t_hit) {
           }
         }
         if (best_e < 0.35) {                    // 正常跟踪：小幅修正
-          pll_psi_ += 0.5 * wrap_pi(best - psi_pred);
+          pll_psi_ += cfg_.ring_pll_gain * wrap_pi(best - psi_pred);
           pll_lock_count_ = std::min(pll_lock_count_ + 1, 200);
         } else {                                 // 换板/丢检后重新开始
           pll_psi_ = psi_c;
@@ -1083,8 +1260,17 @@ Prediction Estimator::predict(double t_hit) {
   if (rotation_mode_) {
     // 方位摆动半宽的物理值 = R/d（用距离中位数算）。观测到的方位范围会偏小，
     // 因为被选中的总是"较正对"的那些板（它们的方位本来就更接近中心）。
-    const double hw = std::max(1e-4, ring_half_width_);   // 只用观测到的摆动半宽
+    const double hw = std::max(1e-4, ring_half_width_);   // 观测到的摆动半宽（用于容差/判据）
     const double w = std::max(0.1, cfg_.ring_omega);
+    // ★ 方位外推要用【几何半宽】：观测半宽被"只检得到较正对板"的选样偏差压小了 ~1°，而板真正转到侧翼时在 ±atan(R/D)。用观测半宽外推会在最需要精度的地方少瞄 1°。
+    // 振幅优先级：框宽自洽反解（不依赖测距）> 几何 atan(R/D) > 观测 min/max
+    double hw_geo_aim = hw;
+    if (cfg_.ring_amp_selfcal && ring_hw_fit_ > 1e-4) {
+      hw_geo_aim = std::clamp(ring_hw_fit_, hw * cfg_.ring_amp_scale_min,
+                              hw * cfg_.ring_amp_scale_max);
+    } else if (cfg_.ring_aim_geo_hw) {
+      hw_geo_aim = std::clamp(ring_hw_geo_, hw, hw * cfg_.ring_aim_hw_scale_max);
+    }
     // ---- (a) track3d：3D 环模型，瞄准命中时刻最正对的那块板 ----
     if (cfg_.ring_strategy == "track3d" && ring3d_ok) {
       const double ph = r3_phi + r3_w * (t_hit - t_now);
@@ -1183,6 +1369,209 @@ Prediction Estimator::predict(double t_hit) {
       model_name_ = "ringpll";
       sigma_ = out.model_sigma;
       return out;
+    }
+
+    // ---- (a) chase【追板】：锁定一块板连续瞄准，转过一定角度后交接给相邻板 ----
+    // 与 dwell 的区别：dwell 是"守在环上一点，等板转过来才开火"，
+    //   板经过该点的时间只占一圈的 ~20%，所以命中率天然被限制在 ~20%（DPS 上限 ~20）。
+    // chase 是"一直瞄准当前这块板的预测位置"：
+    //   ① 交接有滞回（锁存 chase_id_，不每帧重新打分）——follow 策略失败的主因就是每帧重选导致板间来回跳；
+    //   ② 提前量用板自身历史的二次外推（能跟住转向点）；
+    //   ③ 只要求"别太斜"（face_on 交给火控门控），于是可连续开火。
+    if (cfg_.ring_strategy == "chase") {
+      auto face_of = [](const PlateTrack& tr) {
+        return (tr.w_max > 1.0) ? std::clamp(tr.w / tr.w_max, 0.0, 1.0) : 0.0;
+      };
+      // 近/远侧判别：用【正对度归一化后的框宽】比远近。
+      // 直接比 w_px 不行——正对度让框宽从 ~70px 变到 ~0px，把近/远那 12% 的差异完全淹没。
+      // 而归一化后 w/face = 该板"若完全正对时"应有的框宽，正比于 1/距离 → 近侧板明显更大。
+      double rng_min = 1e9;
+      for (int i = 0; i < kMaxTracks; ++i) {
+        const auto& tr = tracks_[i];
+        if (!tr.active || tr.t < t_now - 0.20 || tr.rng < 0.4) continue;
+        rng_min = std::min(rng_min, tr.rng);
+      }
+      auto near_ok = [&](const PlateTrack& tr) {
+        if (cfg_.chase_near_rng_ratio <= 0.0 || rng_min > 1e8 || tr.rng < 0.4) return true;
+        return tr.rng <= cfg_.chase_near_rng_ratio * rng_min;
+      };
+      // 当前锁定的板是否还值得追
+      int cur = -1;
+      if (chase_id_ >= 0 && chase_id_ < kMaxTracks) {
+        const auto& tr = tracks_[chase_id_];
+        if (tr.active && tr.misses <= 3 && tr.t > t_now - 0.20 && near_ok(tr)) cur = chase_id_;
+      }
+      // ★ 交接判据必须和开火门控用【同一个】正对度定义：
+      //   原来交接用实测框宽比 w/w_max、开火用相位模型预测的 |sinψ|，两者经常打架 → 被追的板在"预测视角"下已经 <0.55（开火门控挡住）但交接还没触发，射频白丢。
+      const double cur_face = (cur >= 0) ? (chase_face_ok_ ? chase_face_ : face_of(tracks_[cur])) : -1.0;
+      // 需要交接：当前板转走了 / 丢了 / 还没锁定 —— 但必须有滞回，否则会疯狂抖动
+      const bool dwell_ok = (t_now - chase_since_) > cfg_.chase_min_dwell_s;
+      if (cur < 0 || (cur_face < cfg_.chase_switch_face && dwell_ok)) {
+        int best = -1;
+        double best_face = -1.0;
+        for (int i = 0; i < kMaxTracks; ++i) {
+          if (i == cur) continue;
+          const auto& tr = tracks_[i];
+          if (!tr.active || tr.misses > 3 || tr.t < t_now - 0.20) continue;
+          if (tr.h_n < 6) continue;
+          if (!near_ok(tr)) continue;      // 远侧板不追（打过去会落在车体上）
+          const double f = face_of(tr);
+          if (f < cfg_.chase_min_face) continue;
+          // 交接代价：新板与当前瞄准点的方位差越大，云台要"赶路"越久（这段路打不中）。
+          // 所以不只看"谁更正对"，还要看"跳过去远不远"。
+          const double jump = std::fabs(std::remainder(tr.az - tracks_[cur >= 0 ? cur : i].az, 2 * kPi));
+          const double score = f - cfg_.chase_jump_penalty * (jump / std::max(1e-4, hw));
+          if (score > best_face) { best_face = score; best = i; }
+        }
+        // 当前板还在（只是不够正对）时，新板必须明显更好才换
+        if (best >= 0 && cur >= 0 && best_face < face_of(tracks_[cur]) + cfg_.chase_switch_margin)
+          best = -1;
+        if (best >= 0) {
+          if (best != chase_id_) {
+            ++chase_switches_;
+            chase_hold_until_ = t_now + cfg_.chase_freeze_ms / 1000.0;   // 交接后短暂禁射
+          }
+          chase_id_ = best;
+          chase_since_ = t_now;
+          cur = best;
+        }
+      }
+      if (cur >= 0) {
+        const auto& tr = tracks_[cur];
+        double az_hit = 0.0, face_hit = face_of(tr);
+        bool ok = false;
+        double el_hit_3d = 0.0, rng_hit_3d = 0.0;
+        bool ok3d = false;
+        // ---- ① 3D 环模型：用 obs.pos（= 方位 × 框高反推的单目距离）拟合圆心/相位。
+        //      注意：这条路径实测更差——单目测距 σ≈0.24 m、偏低 ~17%，比环半径 0.212 m 还大，拟合出的相位不可信。默认关闭（chase_use_3d=false），只作接口保留。
+        if (cfg_.chase_use_3d && ring3d_ok) {
+          auto plate_pos = [&](int k, double t) {
+            const double a = r3_phi + r3_w * (t - t_now) + k * kPi * 0.5;
+            return Eigen::Vector3d(r3_cx + r3_R * std::cos(a), r3_cy + r3_R * std::sin(a), r3_cz);
+          };
+          int bk = -1;
+          double bd = 1e9;
+          for (int k = 0; k < 4; ++k) {
+            const Eigen::Vector3d p = plate_pos(k, t_now);
+            if (p.norm() < 0.5) continue;
+            const double dd = std::fabs(std::remainder(std::atan2(p.y(), p.x()) - tr.az, 2 * kPi));
+            if (dd < bd) { bd = dd; bk = k; }
+          }
+          if (bk >= 0 && bd < 0.6 * hw) {
+            const double a = r3_phi + r3_w * (t_hit - t_now) + bk * kPi * 0.5;
+            const Eigen::Vector3d p = plate_pos(bk, t_hit);
+            const double rng = p.norm();
+            if (rng > 0.5) {
+              const Eigen::Vector3d nrm(std::cos(a), std::sin(a), 0.0);
+              out.az = std::atan2(p.y(), p.x());
+              el_hit_3d = std::asin(std::clamp(p.z() / rng, -1.0, 1.0));
+              rng_hit_3d = rng;
+              face_hit = std::fabs(nrm.dot(-p / rng));
+              az_hit = out.az;
+              ok3d = true;
+              ok = true;
+            }
+          }
+        }
+        // ---- ① 环相位模型（首选）：板方位 = center + hw·cos(ψ + k·90°) ----
+        // ψ 由锁相环给出（等效用了整个 2.5 s 的池化历史），所以转向点附近也准；
+        // 追板真正需要的正是这个"板在命中时刻会在哪"的解析预测。
+        if (!ok3d && cfg_.chase_phase_model && pll_inited_ && hw > 1e-4) {
+          const double psi_now = pll_psi_ + pll_omega_ * (t_now - pll_t_);
+          int best_k = 0;
+          double best_d = 1e9;
+          for (int k = 0; k < 4; ++k) {
+            const double cand = center_az_ + hw * std::cos(psi_now + k * kPi * 0.5);
+            const double d = std::fabs(std::remainder(cand - tr.az, 2 * kPi));
+            if (d < best_d) { best_d = d; best_k = k; }
+          }
+          if (best_d < 0.5 * hw) {          // 只有槽位对得上才用（否则说明相位模型不一致）
+            const double psi_h = psi_now + pll_omega_ * (t_hit - t_now);
+            az_hit = center_az_ + hw_geo_aim * std::cos(psi_h + best_k * kPi * 0.5);
+            chase_k_ = best_k;
+            face_hit = std::fabs(std::sin(psi_h + best_k * kPi * 0.5));
+            chase_face_ = std::fabs(std::sin(psi_now + best_k * kPi * 0.5));
+            chase_face_ok_ = true;
+            ok = true;
+          }
+        }
+        if (!ok3d && !ok) chase_face_ok_ = false;
+        // ---- ② 退路：该板自身历史的二次外推 ----
+        // 第二个独立估计：该板自身历史的二次外推（与相位模型互相校验/融合）
+        double az_quad = 0.0;
+        const bool quad_ok = cfg_.chase_quadratic && fit_track_quad(tr, t_now, t_hit, az_quad);
+        if (!ok && quad_ok) { az_hit = az_quad; ok = true; }
+        bool agree_ok = true;
+        if (!ok3d && ok && quad_ok) {
+          const double dis = std::fabs(std::remainder(az_hit - az_quad, 2 * kPi));
+          if (dis < cfg_.chase_agree_fuse_deg * kPi / 180.0) {
+            az_hit = 0.5 * (az_hit + az_quad);         // 两个估计器一致 → 平均降方差
+          } else if (dis > cfg_.chase_agree_gate_deg * kPi / 180.0) {
+            agree_ok = false;                          // 分歧太大 → 这一发不值得打
+          }
+        }
+        if (!ok) {                                  // 退化：至少用线性外推
+          double fa = 0.0, fb = 0.0;
+          if (fit_track_line(tr, fa, fb)) {
+            const double vphys = hw * std::max(0.2, cfg_.ring_omega) * 1.6;
+            fb = std::clamp(fb, -vphys, vphys);
+            az_hit = fa + fb * t_hit;
+            ok = true;
+          }
+        }
+        if (ok) {
+          // ---- 平滑交接：按当前板正对度，把瞄准点提前混向"下一块板" ----
+          if (cfg_.chase_blend && cfg_.chase_phase_model && pll_inited_ && hw > 1e-4 && !ok3d) {
+            const double f_now = chase_face_ok_ ? chase_face_ : 0.0;
+            const double hi = std::max(cfg_.chase_blend_hi, cfg_.chase_blend_lo + 0.02);
+            const double w_raw = std::clamp((hi - f_now) / (hi - cfg_.chase_blend_lo), 0.0, 1.0);
+            // 时间平滑：否则 face 的微小抖动会被放大成 ±1.6° 的瞄准抖动
+            const double al = std::clamp(cfg_.chase_blend_alpha, 0.01, 1.0);
+            chase_blend_w_ += al * (w_raw - chase_blend_w_);
+            const double w = chase_blend_w_;
+            if (w > 0.0) {
+              // 找"下一块板"：除当前槽位外、预测正对度最高的那块
+              const double psi_now3 = pll_psi_ + pll_omega_ * (t_now - pll_t_);
+              const double psi_h3 = psi_now3 + pll_omega_ * (t_hit - t_now);
+              int nk = -1;
+              double nf = -1.0;
+              for (int k = 0; k < 4; ++k) {
+                if (k == chase_k_) continue;
+                const double fk = std::fabs(std::sin(psi_h3 + k * kPi * 0.5));
+                if (fk > nf) { nf = fk; nk = k; }
+              }
+              if (nk >= 0) {
+                const double az_next = center_az_ + hw_geo_aim * std::cos(psi_h3 + nk * kPi * 0.5);
+                az_hit += w * std::remainder(az_next - az_hit, 2 * kPi);
+              }
+            }
+          }
+          out.az = az_hit;
+          out.el = ok3d ? el_hit_3d
+                        : (center_el_ + cfg_.ring_el_offset_deg * kPi / 180.0);
+          out.range = (ok3d && rng_hit_3d > 0.5) ? rng_hit_3d : std::max(0.5, ring_range_med_);
+          range_ = out.range;
+          out.model_sigma = 0.20 / 57.2958;
+          out.model_name = ok3d ? "ringc3d" : "ringchs";
+          out.face_on = std::clamp(face_hit, 0.0, 1.0);
+          // ---- 开火门控：预测必须与实测自洽，且不能在交接赶路期间开火 ----
+          // 相位模型在"当前时刻"的预测 vs 这块板最近一次的实测方位
+          {
+            bool ok_fire = (t_now >= chase_hold_until_);
+            if (!ok3d && cfg_.chase_phase_model && pll_inited_ && hw > 1e-4) {
+              const double psi_now2 = pll_psi_ + pll_omega_ * (t_now - pll_t_);
+              const double pred_now = center_az_ + hw * std::cos(psi_now2 + chase_k_ * kPi * 0.5);
+              const double resid = std::fabs(std::remainder(pred_now - tr.az, 2 * kPi));
+              if (resid > cfg_.chase_max_resid_deg * kPi / 180.0) ok_fire = false;
+            }
+            out.fire_window = ok_fire && agree_ok;
+          }
+          out.valid = true;
+          model_name_ = "ringchs";
+          sigma_ = out.model_sigma;
+          return out;
+        }
+      }
     }
 
     // ---- (a0) follow：锁定一块板持续跟踪，快转过去时交接给下一块 ----
